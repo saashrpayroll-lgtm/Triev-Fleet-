@@ -188,10 +188,8 @@ const DataManagement: React.FC<DataManagementProps> = ({ scopedCityOpsId }) => {
                     failureCount:failure_count,
                     updated_count,
                     skipped_count,
-                    skipped_details,
                     status,
-                    timestamp,
-                    errors
+                    timestamp
                 `)
                 .order('timestamp', { ascending: false })
                 .limit(30);
@@ -1043,7 +1041,18 @@ const DataManagement: React.FC<DataManagementProps> = ({ scopedCityOpsId }) => {
                                             </div>
                                             <div className="flex items-center gap-3">
                                                 <button
-                                                    onClick={() => setSelectedLogRecord(record)}
+                                                    onClick={async () => {
+                                                        if (record.skipped_details || record.errors) {
+                                                            setSelectedLogRecord(record);
+                                                        } else {
+                                                            try {
+                                                                const { data } = await supabase.from('import_history').select('skipped_details, errors').eq('id', record.id).single();
+                                                                setSelectedLogRecord({ ...record, ...data });
+                                                            } catch {
+                                                                setSelectedLogRecord(record);
+                                                            }
+                                                        }
+                                                    }}
                                                     className="px-3 py-1.5 rounded-xl text-xs font-bold text-primary bg-primary/10 hover:bg-primary/20 transition-all border border-primary/20"
                                                 >
                                                     View Details

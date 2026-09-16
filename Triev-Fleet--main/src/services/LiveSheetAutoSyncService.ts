@@ -221,12 +221,13 @@ class LiveSheetAutoSyncService {
             return;
         }
 
-        // ✅ EGRESS: Default fallback 15 min (was 2 min). Admin-configured value overrides this.
-        const intervalMs = (this.config.syncIntervalMinutes || 15) * 60 * 1000;
+        // ✅ EGRESS: Default fallback 15 min, enforced minimum floor of 15 min for automated polling.
+        const intervalMinutes = Math.max(15, this.config.syncIntervalMinutes || 15);
+        const intervalMs = intervalMinutes * 60 * 1000;
         this.nextSyncTime = new Date(Date.now() + intervalMs);
         this.nextSyncCountdown = Math.floor(intervalMs / 1000);
 
-        // \u2705 EGRESS OPTIMIZED: Countdown tick every 30s instead of every 1s.
+        // ✅ EGRESS OPTIMIZED: Countdown tick every 30s instead of every 1s.
         // UI shows approximate remaining time. 1s tick caused 60x unnecessary renders/min.
         this.countdownTimer = setInterval(() => {
             const TICK_S = 30;
@@ -238,8 +239,11 @@ class LiveSheetAutoSyncService {
             this.notifyListeners();
         }, 30_000);
 
-        // Background interval trigger
+        // Background interval trigger — skips execution if tab is hidden
         this.syncIntervalTimer = setInterval(() => {
+            if (typeof document !== 'undefined' && document.hidden) {
+                return;
+            }
             this.executeAutoSync();
         }, intervalMs);
 
@@ -301,6 +305,7 @@ class LiveSheetAutoSyncService {
     public async executeAutoSync(isManual = false): Promise<ImportSummary | null> {
         if (this.isSyncing) return null;
         if (!this.config || (!this.config.sheetId && !isManual)) return null;
+        if (!isManual && typeof document !== 'undefined' && document.hidden) return null;
 
         // Verify lock
         const locked = await this.acquireLock();

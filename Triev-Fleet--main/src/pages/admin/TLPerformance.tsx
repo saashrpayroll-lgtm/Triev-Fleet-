@@ -180,7 +180,8 @@ const TLPerformance: React.FC<TLPerformanceProps> = ({ scopedTlIds }) => {
             const midnightIST = new Date(Date.UTC(y, m - 1, d, 0, 0, 0) - 5.5 * 60 * 60 * 1000).toISOString();
             const endOfDayIST = new Date(Date.UTC(y, m - 1, d, 23, 59, 59, 999) - 5.5 * 60 * 60 * 1000).toISOString();
 
-            const [ridersRes, leadsRes, tlRes, todayCollRes, weekCollRes, monthCollRes, grandCollRes, todayLedgerRes] = await Promise.all([
+            // 1. Fetch Riders, Leads, TLs, and live today ledger
+            const [ridersRes, leadsRes, tlRes, todayLedgerRes] = await Promise.all([
                 scopedTlIds && scopedTlIds.length > 0
                     ? fetchAllRidersPaginated('id, team_leader_id, status, wallet_amount, allotment_date, inactivated_at, created_at', { column: 'team_leader_id', value: scopedTlIds, type: 'in' })
                     : fetchAllRidersPaginated('id, team_leader_id, status, wallet_amount, allotment_date, inactivated_at, created_at'),
@@ -189,22 +190,6 @@ const TLPerformance: React.FC<TLPerformanceProps> = ({ scopedTlIds }) => {
                     ? supabase.from('leads').select('id, created_by, status, created_at').in('created_by', scopedTlIds)
                     : supabase.from('leads').select('id, created_by, status, created_at'),
                 tlQuery,
-                // Today's collection — scoped
-                scopedTlIds && scopedTlIds.length > 0
-                    ? supabase.from('daily_collections').select('team_leader_id, total_collection').eq('date', todayStr).in('team_leader_id', scopedTlIds)
-                    : supabase.from('daily_collections').select('team_leader_id, total_collection').eq('date', todayStr),
-                // Weekly collection (Mon–today) — scoped
-                scopedTlIds && scopedTlIds.length > 0
-                    ? supabase.from('daily_collections').select('team_leader_id, total_collection').gte('date', weekStartStr).in('team_leader_id', scopedTlIds)
-                    : supabase.from('daily_collections').select('team_leader_id, total_collection').gte('date', weekStartStr),
-                // Monthly collection (1st–today) — scoped
-                scopedTlIds && scopedTlIds.length > 0
-                    ? supabase.from('daily_collections').select('team_leader_id, total_collection').gte('date', monthStartStr).in('team_leader_id', scopedTlIds)
-                    : supabase.from('daily_collections').select('team_leader_id, total_collection').gte('date', monthStartStr),
-                // Grand Total — all time — scoped
-                scopedTlIds && scopedTlIds.length > 0
-                    ? supabase.from('daily_collections').select('team_leader_id, total_collection').in('team_leader_id', scopedTlIds)
-                    : supabase.from('daily_collections').select('team_leader_id, total_collection'),
                 // Today's live ledger additions
                 supabase.from('wallet_ledger').select('amount, rider: riders!inner(team_leader_id)')
                     .eq('mode', 'ADD')
@@ -221,26 +206,71 @@ const TLPerformance: React.FC<TLPerformanceProps> = ({ scopedTlIds }) => {
             if (ridersRes.error) throw ridersRes.error;
             if (leadsRes.error) throw leadsRes.error;
             if (tlRes.error) throw tlRes.error;
-            if (todayCollRes.error) throw todayCollRes.error;
-            if (weekCollRes.error) throw weekCollRes.error;
-            if (monthCollRes.error) throw monthCollRes.error;
-            if (grandCollRes.error) throw grandCollRes.error;
             if (todayLedgerRes.error) {
                 console.warn('Today ledger live sync warning:', todayLedgerRes.error);
             }
 
-            const aggMap = (rows: { team_leader_id: string; total_collection: number }[]) => {
-                const map: Record<string, number> = {};
-                rows.forEach(r => {
-                    if (r.team_leader_id) map[r.team_leader_id] = (map[r.team_leader_id] || 0) + (Number(r.total_collection) || 0);
-                });
-                return map;
-            };
+            let todayMap: Record<string, number> = {};
+            let weeklyMap: Record<string, number> = {};
+            let monthlyMap: Record<string, number> = {};
+            let grandTotalMap: Record<string, number> = {};
 
-            const todayMap = aggMap(todayCollRes.data || []);
-            const weeklyMap = aggMap(weekCollRes.data || []);
-            const monthlyMap = aggMap(monthCollRes.data || []);
-            const grandTotalMap = aggMap(grandCollRes.data || []);
+            // 2. High-Efficiency Server Aggregation RPC (Saves Megabytes of Egress)
+            let rpcSuccess = false;
+            try {
+                const { data: aggData, error: aggErr } = await supabase.rpc('get_tl_collection_aggregates', {
+                    p_tl_ids: scopedTlIds && scopedTlIds.length > 0 ? scopedTlIds : null,
+                    p_today: todayStr,
+                    p_week_start: weekStartStr,
+                    p_month_start: monthStartStr
+                });
+
+                if (!aggErr && aggData && Array.isArray(aggData) && aggData.length > 0) {
+                    aggData.forEach((row: any) => {
+                        const id = row.team_leader_id;
+                        if (id) {
+                            todayMap[id] = Number(row.today_total) || 0;
+                            weeklyMap[id] = Number(row.week_total) || 0;
+                            monthlyMap[id] = Number(row.month_total) || 0;
+                            grandTotalMap[id] = Number(row.grand_total) || 0;
+                        }
+                    });
+                    rpcSuccess = true;
+                }
+            } catch {
+                rpcSuccess = false;
+            }
+
+            // Fallback: If RPC is not available yet, query daily_collections
+            if (!rpcSuccess) {
+                const [todayCollRes, weekCollRes, monthCollRes, grandCollRes] = await Promise.all([
+                    scopedTlIds && scopedTlIds.length > 0
+                        ? supabase.from('daily_collections').select('team_leader_id, total_collection').eq('date', todayStr).in('team_leader_id', scopedTlIds)
+                        : supabase.from('daily_collections').select('team_leader_id, total_collection').eq('date', todayStr),
+                    scopedTlIds && scopedTlIds.length > 0
+                        ? supabase.from('daily_collections').select('team_leader_id, total_collection').gte('date', weekStartStr).in('team_leader_id', scopedTlIds)
+                        : supabase.from('daily_collections').select('team_leader_id, total_collection').gte('date', weekStartStr),
+                    scopedTlIds && scopedTlIds.length > 0
+                        ? supabase.from('daily_collections').select('team_leader_id, total_collection').gte('date', monthStartStr).in('team_leader_id', scopedTlIds)
+                        : supabase.from('daily_collections').select('team_leader_id, total_collection').gte('date', monthStartStr),
+                    scopedTlIds && scopedTlIds.length > 0
+                        ? supabase.from('daily_collections').select('team_leader_id, total_collection').in('team_leader_id', scopedTlIds)
+                        : supabase.from('daily_collections').select('team_leader_id, total_collection')
+                ]);
+
+                const aggMap = (rows: { team_leader_id: string; total_collection: number }[]) => {
+                    const map: Record<string, number> = {};
+                    rows.forEach(r => {
+                        if (r.team_leader_id) map[r.team_leader_id] = (map[r.team_leader_id] || 0) + (Number(r.total_collection) || 0);
+                    });
+                    return map;
+                };
+
+                todayMap = aggMap(todayCollRes.data || []);
+                weeklyMap = aggMap(weekCollRes.data || []);
+                monthlyMap = aggMap(monthCollRes.data || []);
+                grandTotalMap = aggMap(grandCollRes.data || []);
+            }
 
             // Reconcile Live Today's Ledger
             const liveTodayMap: Record<string, number> = {};

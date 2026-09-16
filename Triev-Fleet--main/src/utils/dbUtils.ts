@@ -201,6 +201,8 @@ export async function fetchTablePaginated(
 ): Promise<{ data: any[] | null; error: any }> {
     const cacheKey = `${tableName}:${selectQuery}:${JSON.stringify(filters || [])}`;
     const isLiveTable = tableName === 'wallet_ledger' || tableName === 'daily_collections' || tableName === 'wallet_transactions';
+    // 2 minutes for live tables (prevents hundreds of MBs of egress when navigating pages), 5 min for static tables
+    const tableTtl = isLiveTable ? (2 * 60 * 1000) : CACHE_TTL_MS;
 
     // 1. Check in-memory cache
     const cached = queryCache.get(cacheKey);
@@ -208,13 +210,11 @@ export async function fetchTablePaginated(
         return { data: cached.data, error: null };
     }
 
-    // 1.1 Check persistent sessionStorage cache for non-live tables (preserves across F5 refreshes)
-    if (!isLiveTable) {
-        const sessionData = getSessionCache(cacheKey);
-        if (sessionData && sessionData.length > 0) {
-            queryCache.set(cacheKey, { data: sessionData, expiresAt: Date.now() + CACHE_TTL_MS });
-            return { data: sessionData, error: null };
-        }
+    // 1.1 Check persistent sessionStorage cache (preserves across F5 refreshes and tab switches)
+    const sessionData = getSessionCache(cacheKey);
+    if (sessionData && sessionData.length > 0) {
+        queryCache.set(cacheKey, { data: sessionData, expiresAt: Date.now() + tableTtl });
+        return { data: sessionData, error: null };
     }
 
     // 2. Check in-flight promise deduplication
@@ -264,14 +264,13 @@ export async function fetchTablePaginated(
                 from += limit;
             }
 
-            // Cache result: live tables get a very short TTL (3 seconds) to deduplicate simultaneous mounts, no sessionStorage
-            const ttl = isLiveTable ? 3000 : CACHE_TTL_MS;
+            // Cache result in memory and sessionStorage
             queryCache.set(cacheKey, {
                 data: allData,
-                expiresAt: Date.now() + ttl
+                expiresAt: Date.now() + tableTtl
             });
-            if (!isLiveTable && allData.length > 0) {
-                setSessionCache(cacheKey, allData, CACHE_TTL_MS);
+            if (allData.length > 0) {
+                setSessionCache(cacheKey, allData, tableTtl);
             }
 
             return { data: allData, error: null };
