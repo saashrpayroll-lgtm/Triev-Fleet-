@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { MessageCircle, X, Send, Paperclip, Minimize2, Sparkles, User, Bot, Loader2, Zap, Brain, Globe } from 'lucide-react';
+import { MessageCircle, X, Send, Paperclip, Minimize2, Sparkles, User, Bot, Zap, Brain, Globe } from 'lucide-react';
 import { useLocation } from 'react-router-dom';
 import { useSupabaseAuth } from '@/contexts/SupabaseAuthContext';
 import { supabase } from '@/config/supabase';

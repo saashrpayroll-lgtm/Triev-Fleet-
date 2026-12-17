@@ -7,7 +7,6 @@ interface NewsItem {
     id: string;
     details: string;
     timestamp: string; // ISO String from Supabase
-    actionType: string;
 }
 
 const AINewsTicker: React.FC = () => {
@@ -18,13 +17,13 @@ const AINewsTicker: React.FC = () => {
         const fetchNews = async () => {
             const { data } = await supabase
                 .from('activity_logs')
-                .select('id, details, timestamp, action_type') // ✅ EGRESS: column-restricted
+                .select('id, details, timestamp') // ✅ EGRESS: column-restricted
                 .order('timestamp', { ascending: false })
                 .limit(10);
 
 
             if (data) {
-                setNews(data as NewsItem[]);
+                setNews(data);
             }
         };
 

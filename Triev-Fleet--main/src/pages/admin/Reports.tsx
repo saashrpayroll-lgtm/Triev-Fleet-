@@ -1,3 +1,4 @@
+import { reportLedger } from '@/utils/reportLedger';
 import React, { useState, useEffect, useMemo } from 'react';
 import { supabase } from '@/config/supabase';
 import { Rider, User, Request } from '@/types';
@@ -36,7 +37,7 @@ import {
     ActivityLogEntry,
 } from '@/utils/reportUtils';
 import { exportToCSV, exportToExcel, exportToPDF } from '@/utils/exportUtils';
-import { fetchAllRidersPaginated } from '@/utils/dbUtils';
+import { fetchAllRidersPaginated, fetchTablePaginated } from '@/utils/dbUtils';
 // --- Types ---
 interface ReportFilters {
     status: string;
@@ -120,20 +121,22 @@ const Reports: React.FC<ReportsProps> = ({ scopedTlIds }) => {
                     status, 
                     teamLeaderId:team_leader_id,
                     teamLeaderName:team_leader_name,
-                    createdAt:created_at
+                    createdAt:created_at, updatedAt:updated_at
                 `, scopedTlIds && scopedTlIds.length > 0
                     ? { column: 'team_leader_id', value: scopedTlIds, type: 'in' as const }
                     : undefined),
                 supabase.from('users').select(`
                     id, fullName:full_name, email, role, status
                 `),
-                supabase.from('requests').select(`
+                fetchTablePaginated('requests', `
                     id, ticketId:ticket_id, type, subject, description, priority, 
                     status, userId:user_id, userName:user_name, userRole:user_role, 
                     createdAt:created_at
-                `),
-                supabase.from('leads').select('id, created_at, status'),
-                supabase.from('daily_collections').select('team_leader_id, date, total_collection, active_riders_count') // ✅ EGRESS
+                `, scopedTlIds ? [{ column: 'user_id', operator: 'in', value: scopedTlIds }] : undefined),
+                fetchTablePaginated('leads', 'id, created_at, status',
+                    scopedTlIds ? [{ column: 'created_by', operator: 'in', value: scopedTlIds }] : undefined),
+                fetchTablePaginated('daily_collections', 'team_leader_id, date, total_collection, active_riders_count',
+                    scopedTlIds ? [{ column: 'team_leader_id', operator: 'in', value: scopedTlIds }] : undefined)
             ]);
 
             if (ridersRes.error) throw ridersRes.error;
@@ -271,9 +274,10 @@ const Reports: React.FC<ReportsProps> = ({ scopedTlIds }) => {
     const handleGenerateReport = async () => {
         setGenerating(true);
         let data: any[] = [];
-        const startDate = new Date(filters.startDate);
-        const endDate = new Date(filters.endDate);
-        endDate.setHours(23, 59, 59);
+        setReportStats([]);
+        setReportGenerated(false);
+        const startDate = startOfDay(parseISO(filters.startDate));
+        const endDate = endOfDay(parseISO(filters.endDate));
 
         try {
             switch (selectedTemplate) {
@@ -317,30 +321,16 @@ const Reports: React.FC<ReportsProps> = ({ scopedTlIds }) => {
                     data = generateRequestReport(requests, { status: filters.status, startDate, endDate });
                     break;
                 case 'activity_log_report':
-                    const logs = await fetchActivityLogs();
+                    const logs = await fetchActivityLogs(startDate, endDate);
                     data = generateActivityReport(logs, { startDate, endDate });
                     break;
                 case 'system_health':
                     data = generateSystemHealthReport(riders, teamLeaders, requests);
                     break;
                 case 'revenue_report': {
-                    // Fetch billing (Rent Charges) and Collections
-                    const { data: ledgerEntries } = await supabase
-                        .from('wallet_ledger')
-                        .select('amount, mode, transaction_type, transaction_date, created_at')
-                        .gte('created_at', startDate.toISOString())
-                        .lte('created_at', endDate.toISOString())
-                        .in('transaction_type', [
-                            'SYSTEM_RENT_CHARGE', 'DAILY_COLLECTION', 'DAILY COLLECTION',
-                            'RENT_COLLECTION', 'RENT COLLECTION',
-                            'FTD_COLLECTION', 'FTD COLLECTION',
-                            'COLLECTION', 'RENT'
-                        ]);
-
-                    if (!ledgerEntries) throw new Error('Failed to fetch revenue data');
-
+                    const ledgerEntries = await reportLedger('revenue', startDate, endDate, scopedTlIds);
                     const revenueReportData = generateRevenueReport(ledgerEntries, startDate, endDate);
-                    setReportData(revenueReportData);
+                    data = revenueReportData;
 
                     // Summary Stats
                     const totalBillingRevenue = revenueReportData.find((r: any) => r.Date === 'TOTAL')?.['Billing (Rent)'] || 0;
@@ -355,27 +345,13 @@ const Reports: React.FC<ReportsProps> = ({ scopedTlIds }) => {
                 }
 
                 case 'defaulter_list': {
-                    // Fetch riders with negative wallet
-                    const { data: defaulterRiders } = await supabase
-                        .from('riders')
-                        .select('id, triev_id, rider_name, mobile_number, wallet_amount, team_leader_id, status, client_name') // ✅ EGRESS
-                        .lt('wallet_amount', 0) // Only negative
-                        .order('wallet_amount', { ascending: true }) // Highest debt first
-                        .limit(50000);
-
-
-                    if (!defaulterRiders) throw new Error('Failed to fetch defaulter list');
-
-                    // Filter by threshold if provided
-                    const defaulterReportData = generateDefaulterReport(defaulterRiders, threshold);
-                    setReportData(defaulterReportData);
-
-                    // Summary Stats
-                    const totalDebt = defaulterRiders.reduce((sum, r) => sum + Math.abs(r.wallet_amount), 0);
-                    const avgDebt = defaulterRiders.length > 0 ? totalDebt / defaulterRiders.length : 0;
+                    // Reuse the already scoped, camel-cased riders and summarize only qualifying rows.
+                    data = generateDefaulterReport(riders, threshold);
+                    const totalDebt = data.reduce((sum, row) => sum + Math.abs(row['Wallet Balance']), 0);
+                    const avgDebt = data.length ? totalDebt / data.length : 0;
 
                     setReportStats([
-                        { label: 'Total Defaulters', value: defaulterRiders.length, color: 'rose' },
+                        { label: 'Total Defaulters', value: data.length, color: 'rose' },
                         { label: 'Total Debt', value: `₹${totalDebt.toLocaleString()}`, color: 'red' },
                         { label: 'Avg Debt', value: `₹${avgDebt.toLocaleString(undefined, { maximumFractionDigits: 0 })}`, color: 'orange' }
                     ]);
@@ -383,36 +359,7 @@ const Reports: React.FC<ReportsProps> = ({ scopedTlIds }) => {
                 }
 
                 case 'tl_daily_collection': {
-                    // Fetch Active Team Leaders
-                    const { data: teamLeadersData } = await supabase
-                        .from('users')
-                        .select('id, fullName:full_name')
-                        .eq('role', 'teamLeader')
-                        .eq('status', 'active');
-
-                    // FIX: We must join riders to attribute collection to a TL.
-                    // Rewriting query to include RIDER relationship.
-                    const { data: ledgerWithRiders } = await supabase
-                        .from('wallet_ledger')
-                        .select(`
-                            amount, 
-                            created_at,
-                            rider:riders (
-                                team_leader_id
-                            )
-                        `)
-                        .gte('created_at', startDate.toISOString())
-                        .lte('created_at', endDate.toISOString())
-                        .in('transaction_type', [
-                            'DAILY_COLLECTION', 'DAILY COLLECTION',
-                            'RENT_COLLECTION', 'RENT COLLECTION',
-                            'FTD_COLLECTION', 'FTD COLLECTION',
-                            'COLLECTION', 'RENT'
-                        ])
-                        .eq('mode', 'ADD');
-
-                    if (!ledgerWithRiders || !teamLeadersData) throw new Error('Failed to fetch ledger data');
-
+                    const ledgerWithRiders = await reportLedger('daily', startDate, endDate, scopedTlIds);
                     const logsForReport = ledgerWithRiders.map((entry: any) => ({
                         amount: entry.amount,
                         type: 'credit',
@@ -422,7 +369,7 @@ const Reports: React.FC<ReportsProps> = ({ scopedTlIds }) => {
 
                     data = generateTLDailyCollectionReport(
                         logsForReport as any[],
-                        teamLeadersData.map(tl => ({ ...tl, id: tl.id, fullName: tl.fullName })) as any[],
+                        teamLeaders.filter(tl => tl.status === 'active'),
                         startDate,
                         endDate,
                         selectedTLs
@@ -433,16 +380,11 @@ const Reports: React.FC<ReportsProps> = ({ scopedTlIds }) => {
                     data = generateFleetHealthReport(riders, teamLeaders);
                     break;
                 case 'collection_summary': {
-                    let query = supabase.from('daily_collections').select('team_leader_id, date, total_collection, active_riders_count') // ✅ EGRESS
-                        .gte('date', filters.startDate)
-                        .lte('date', filters.endDate);
-
-                    if (selectedTLs.length > 0) {
-                        query = query.in('team_leader_id', selectedTLs);
-                    }
-
-                    const { data: colls } = await query;
-                    data = generateCollectionSummaryReport(colls || [], teamLeaders);
+                    const colls = dailyCollections.filter(row =>
+                        row.date >= filters.startDate && row.date <= filters.endDate &&
+                        (!selectedTLs.length || selectedTLs.includes(row.team_leader_id))
+                    );
+                    data = generateCollectionSummaryReport(colls, teamLeaders);
                     break;
                 }
                 case 'rider_tenure_report':
@@ -461,28 +403,13 @@ const Reports: React.FC<ReportsProps> = ({ scopedTlIds }) => {
                     }
                     break;
                 case 'payment_consistency': {
-                    const thirtyDaysAgo = subDays(new Date(), 30).toISOString();
-                    const { data: ledger } = await supabase
-                        .from('wallet_ledger')
-                        .select('rider_id, amount')
-                        .in('transaction_type', [
-                            'DAILY_COLLECTION', 'DAILY COLLECTION',
-                            'RENT_COLLECTION', 'RENT COLLECTION',
-                            'FTD_COLLECTION', 'FTD COLLECTION',
-                            'COLLECTION', 'RENT'
-                        ])
-                        .eq('mode', 'ADD')
-                        .gte('created_at', thirtyDaysAgo);
-                    data = generatePaymentConsistencyReport(ledger || [], riders);
+                    const ledger = await reportLedger('payments', subDays(new Date(), 30), new Date(), scopedTlIds);
+                    data = generatePaymentConsistencyReport(ledger, riders);
                     break;
                 }
                 case 'client_performance': {
-                    const { data: ledgerEntries } = await supabase
-                        .from('wallet_ledger')
-                        .select('amount, mode, transaction_type, transaction_date, created_at, rider:riders(client_name)')
-                        .gte('created_at', startDate.toISOString())
-                        .lte('created_at', endDate.toISOString());
-                    data = generateClientPerformanceReport(riders, ledgerEntries || [], startDate, endDate);
+                    const ledgerEntries = await reportLedger('clients', startDate, endDate, scopedTlIds);
+                    data = generateClientPerformanceReport(riders, ledgerEntries, startDate, endDate);
                     break;
                 }
                 case 'daily_growth_analysis': {
@@ -516,11 +443,14 @@ const Reports: React.FC<ReportsProps> = ({ scopedTlIds }) => {
             metadata
         `);
 
+        if (scopedTlIds?.length === 0) return [];
+        if (scopedTlIds) query = query.in('user_id', scopedTlIds);
         if (start) query = query.gte('timestamp', start.toISOString());
         if (end) query = query.lte('timestamp', end.toISOString());
         if (actionType) query = query.eq('action_type', actionType);
 
-        const { data } = await query.order('timestamp', { ascending: false }).limit(actionType ? 5000 : 2000);
+        const { data, error } = await query.order('timestamp', { ascending: false }).limit(actionType ? 5000 : 2000);
+        if (error) throw error;
         return (data || []) as ActivityLogEntry[];
     };
 
@@ -722,6 +652,7 @@ const Reports: React.FC<ReportsProps> = ({ scopedTlIds }) => {
                                 {REPORT_TEMPLATES.map((template) => (
                                     <button
                                         key={template.id}
+                                        disabled={generating}
                                         onClick={() => { setSelectedTemplate(template.id); setReportGenerated(false); }}
                                         className={`w-full text-left p-4 rounded-xl border transition-all ${selectedTemplate === template.id ? 'bg-primary/10 border-primary text-primary' : 'hover:bg-muted'}`}
                                     >

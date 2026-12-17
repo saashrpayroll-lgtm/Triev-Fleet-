@@ -85,12 +85,12 @@ const UserManagementPage: React.FC<UserManagementPageProps> = ({ scopedCityOpsId
         const fetchResetRequests = async () => {
             const { data, error } = await supabase
                 .from('password_reset_requests')
-                .select('id, user_id, user_name, user_email, requested_at, status, resolved_at, resolved_by') // ✅ EGRESS + SECURITY
+                .select('id, userId:user_id, mobileNumber:mobile_number, requestedAt:requested_at, status, createdAt:created_at') // ✅ EGRESS + SECURITY
                 .eq('status', 'pending');
 
 
             if (!error && data) {
-                setPasswordResetRequests(data as PasswordResetRequest[]);
+                setPasswordResetRequests(data);
             }
         };
 
@@ -155,7 +155,7 @@ const UserManagementPage: React.FC<UserManagementPageProps> = ({ scopedCityOpsId
         setIsSubmittingBulk(false);
     };
 
-    const handleExport = () => {
+    const handleExport = async () => {
         if (userData?.permissions?.reports?.generate === false) {
             toast.error("Permission Denied: You cannot export data.");
             return;
@@ -177,7 +177,7 @@ const UserManagementPage: React.FC<UserManagementPageProps> = ({ scopedCityOpsId
             'Joined Date': u.createdAt ? new Date(u.createdAt).toLocaleDateString() : 'N/A'
         }));
 
-        const success = exportToExcel(data, 'User_List');
+        const success = await exportToExcel(data, 'User_List');
         if (success) toast.success("User list exported successfully");
         else toast.error("Failed to export user list");
     };
@@ -221,7 +221,7 @@ const UserManagementPage: React.FC<UserManagementPageProps> = ({ scopedCityOpsId
             }
 
             // Mark all pending reset requests for this user as approved
-            await supabase
+            const { error: approvalError } = await supabase
                 .from('password_reset_requests')
                 .update({
                     status: 'approved',
@@ -230,6 +230,12 @@ const UserManagementPage: React.FC<UserManagementPageProps> = ({ scopedCityOpsId
                 })
                 .eq('user_id', user.id)
                 .eq('status', 'pending');
+
+            if (approvalError) {
+                toast.warning('Password change required, but the pending reset request could not be marked approved.');
+            } else {
+                setPasswordResetRequests(previous => previous.filter(request => request.userId !== user.id));
+            }
 
             // Log activity
             await supabase.from('activity_logs').insert({

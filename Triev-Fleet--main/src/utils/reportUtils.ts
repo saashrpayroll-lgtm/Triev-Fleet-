@@ -24,6 +24,11 @@ export const mapRiderFromDB = (data: any): Rider => ({
     photoUrl: data.photo_url || data.photoUrl || data.photo
 });
 
+export const collectionTypes = [
+    'DAILY_COLLECTION', 'DAILY COLLECTION', 'RENT_COLLECTION', 'RENT COLLECTION',
+    'FTD_COLLECTION', 'FTD COLLECTION', 'COLLECTION', 'RENT'
+];
+
 export interface WalletTransactionSummary {
     amount: number;
     type: string;
@@ -795,7 +800,7 @@ export const generateRevenueReport = (
 
             if (entry.transaction_type === 'SYSTEM_RENT_CHARGE' && entry.mode === 'SUBTRACT') {
                 current.billing += amount;
-            } else if (['DAILY_COLLECTION', 'RENT_COLLECTION', 'FTD_COLLECTION'].includes(entry.transaction_type) && entry.mode === 'ADD') {
+            } else if (collectionTypes.includes(entry.transaction_type) && entry.mode === 'ADD') {
                 current.collection += amount;
             }
         }
@@ -868,7 +873,7 @@ export const generateClientPerformanceReport = (
 
         if (entry.transaction_type === 'SYSTEM_RENT_CHARGE' && entry.mode === 'SUBTRACT') {
             data.billed += amount;
-        } else if (['DAILY_COLLECTION', 'RENT_COLLECTION', 'FTD_COLLECTION', 'COLLECTION', 'RENT', 'DAILY COLLECTION', 'RENT COLLECTION', 'FTD COLLECTION'].includes(entry.transaction_type) && entry.mode === 'ADD') {
+        } else if (collectionTypes.includes(entry.transaction_type) && entry.mode === 'ADD') {
             data.collected += amount;
         }
     });
