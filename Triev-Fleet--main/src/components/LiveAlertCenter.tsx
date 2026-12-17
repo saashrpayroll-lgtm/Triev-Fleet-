@@ -1,3 +1,4 @@
+import { watchAlertRefresh } from '@/utils/alertRefresh';
 import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Link } from 'react-router-dom';
@@ -84,24 +85,15 @@ const LiveAlertCenter: React.FC<LiveAlertCenterProps> = ({
     };
 
     useEffect(() => {
-        fetchAlertRiders();
-
-        // ✅ EGRESS OPTIMIZED: Fixed channel name prevents duplicate connections on each mount.
-        // A random suffix created a new Supabase connection every time this component mounted.
+        const refresh = watchAlertRefresh(fetchAlertRiders);
         const channel = supabase
             .channel('live-alert-riders')
-            .on('postgres_changes', { event: '*', schema: 'public', table: 'riders' }, () => {
-                fetchAlertRiders();
-            })
+            .on('postgres_changes', { event: '*', schema: 'public', table: 'riders' }, refresh.invalidate)
             .subscribe();
 
-        // ✅ EGRESS OPTIMIZED: Reduced fallback poll from 90s to 10 min.
-        // The realtime subscription above handles instant updates.
-        const interval = setInterval(fetchAlertRiders, 10 * 60 * 1000);
-
         return () => {
+            refresh.stop();
             supabase.removeChannel(channel);
-            clearInterval(interval);
         };
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [teamLeaderId]);

@@ -151,36 +151,26 @@ export const SupabaseAuthProvider: React.FC<{ children: ReactNode }> = ({ childr
             setLoading(false);
         }, 3500);
 
-        // Get initial session
-        supabase.auth.getSession().then(({ data: { session } }) => {
-            clearTimeout(safetyTimer);
-            setSession(session);
-            setUser(session?.user ?? null);
-            if (session?.user) {
-                fetchUserData(session.user.id, session.user.email);
-                setupSubscription(session.user.id);
-            } else {
-                setLoading(false);
-            }
-        }).catch((err) => {
-            console.error('Failed to get Supabase auth session:', err);
-            clearTimeout(safetyTimer);
-            setLoading(false);
-        });
-
-        // Listen for auth changes
+        // Supabase sends INITIAL_SESSION on subscription, including for a signed-out user.
+        // A parallel getSession() would fetch the same profile and open a second channel.
+        let subscribedUserId: string | undefined;
         const {
             data: { subscription: authListener },
         } = supabase.auth.onAuthStateChange((_event, session) => {
+            clearTimeout(safetyTimer);
             setSession(session);
             setUser(session?.user ?? null);
 
-            // Clean up previous subscription if exists
-            if (subscription) supabase.removeChannel(subscription);
+            const userId = session?.user.id;
+            if (userId !== subscribedUserId) {
+                if (subscription) supabase.removeChannel(subscription);
+                subscription = null;
+                subscribedUserId = userId;
+                if (userId) setupSubscription(userId);
+            }
 
             if (session?.user) {
                 fetchUserData(session.user.id, session.user.email);
-                setupSubscription(session.user.id);
             } else {
                 setUserData(null);
                 setLoading(false);

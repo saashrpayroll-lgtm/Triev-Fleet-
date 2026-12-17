@@ -614,7 +614,8 @@ export default async function handler(req, res) {
 
                     if (trievIdRaw && cleanString(existingRider.triev_id) !== trievIdRaw) updatePayload.triev_id = trievIdRaw;
                     if (currentRiderName && cleanString(existingRider.rider_name) !== currentRiderName) updatePayload.rider_name = currentRiderName;
-                    if (mobile && cleanString(existingRider.mobile_number) !== mobile) updatePayload.mobile_number = mobile;
+                    // The database trigger stores +91 while the sheet uses local digits.
+                    if (mobile && normalizeMobile(existingRider.mobile_number) !== mobile) updatePayload.mobile_number = mobile;
                     if (chassis && cleanString(existingRider.chassis_number) !== chassis) updatePayload.chassis_number = chassis;
                     if (clientName && cleanString(existingRider.client_name) !== clientName) updatePayload.client_name = clientName;
                     if (clientId && cleanString(existingRider.client_id) !== clientId) updatePayload.client_id = clientId;
