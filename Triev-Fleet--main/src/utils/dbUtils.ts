@@ -67,6 +67,10 @@ function pruneSessionCache() {
 }
 
 export function invalidateDbCache(tablePrefix?: string) {
+    // A read started before a write must not repopulate either cache after invalidation.
+    for (const key of inFlightRequests.keys()) {
+        if (!tablePrefix || key.startsWith(tablePrefix)) inFlightRequests.delete(key);
+    }
     if (!tablePrefix) {
         queryCache.clear();
         try {
@@ -137,7 +141,7 @@ export async function fetchAllRidersPaginated(
     }
 
     // 3. Dispatch fetch
-    const fetchPromise = (async () => {
+    const fetchPromise = Promise.resolve().then(async () => {
         const allData: any[] = [];
         let from = 0;
         const limit = 1000;
@@ -169,6 +173,7 @@ export async function fetchAllRidersPaginated(
             }
 
             // Cache result in memory and sessionStorage
+            if (inFlightRequests.get(cacheKey) !== fetchPromise) return { data: allData, error: null };
             queryCache.set(cacheKey, {
                 data: allData,
                 expiresAt: Date.now() + CACHE_TTL_MS
@@ -182,9 +187,9 @@ export async function fetchAllRidersPaginated(
             console.error("fetchAllRidersPaginated error:", err);
             return { data: null, error: err };
         } finally {
-            inFlightRequests.delete(cacheKey);
+            if (inFlightRequests.get(cacheKey) === fetchPromise) inFlightRequests.delete(cacheKey);
         }
-    })();
+    });
 
     inFlightRequests.set(cacheKey, fetchPromise);
     return fetchPromise;
@@ -224,7 +229,7 @@ export async function fetchTablePaginated(
     }
 
     // 3. Dispatch fetch
-    const fetchPromise = (async () => {
+    const fetchPromise = Promise.resolve().then(async () => {
         const allData: any[] = [];
         let from = 0;
         const limit = 1000;
@@ -265,6 +270,7 @@ export async function fetchTablePaginated(
             }
 
             // Cache result in memory and sessionStorage
+            if (inFlightRequests.get(cacheKey) !== fetchPromise) return { data: allData, error: null };
             queryCache.set(cacheKey, {
                 data: allData,
                 expiresAt: Date.now() + tableTtl
@@ -278,9 +284,9 @@ export async function fetchTablePaginated(
             console.error(`fetchTablePaginated (${tableName}) error:`, err);
             return { data: null, error: err };
         } finally {
-            inFlightRequests.delete(cacheKey);
+            if (inFlightRequests.get(cacheKey) === fetchPromise) inFlightRequests.delete(cacheKey);
         }
-    })();
+    });
 
     inFlightRequests.set(cacheKey, fetchPromise);
     return fetchPromise;

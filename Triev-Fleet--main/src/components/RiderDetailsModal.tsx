@@ -1,3 +1,5 @@
+import { invalidateDbCache } from '@/utils/dbUtils';
+import RiderExclusionControls, { type RiderFlags } from './RiderExclusionControls';
 import React, { useEffect, useState, useRef } from 'react';
 import { Rider, ActivityLog } from '@/types';
 import { X, Phone, MessageCircle, History, AlertTriangle, ShieldCheck, Building2, Bike, UserCheck, Calendar, Download, Wallet, ArrowUpRight, ArrowDownLeft, RefreshCw } from 'lucide-react';
@@ -19,9 +21,10 @@ import { RiderRatingService } from '@/services/RiderRatingService';
 import { StarRatingResult } from '@/utils/starRatingEngine';
 
 interface RiderDetailsModalProps {
-    rider: Rider;
+    rider: Rider & { photo_url?: string };
     onClose: () => void;
     onUpdate?: () => void;
+    onFlagsSaved?: (id: string, flags: RiderFlags) => void;
 }
 
 interface TeamLeaderInfo {
@@ -40,20 +43,20 @@ interface LedgerEntry {
     transaction_date?: string;
 }
 
-const RiderDetailsModal: React.FC<RiderDetailsModalProps> = ({ rider, onClose, onUpdate }) => {
+const RiderDetailsModal: React.FC<RiderDetailsModalProps> = ({ rider, onClose, onUpdate, onFlagsSaved }) => {
     const { userData } = useSupabaseAuth();
     const [activeTab, setActiveTab] = useState<'profile' | 'wallet' | 'idcard'>('profile');
     const canViewIdCard = userData?.permissions?.riders?.idCard;
 
     // Profile State
-    const [score, setScore] = useState<{ score: number; label: string; color: string }>({ score: 0, label: 'Calculating...', color: 'text-gray-500' });
-    const [history, setHistory] = useState<ActivityLog[]>([]);
+    const score = AIService.calculateRiderScore(rider);
+    const [history, setHistory] = useState<Pick<ActivityLog, 'id' | 'actionType' | 'details' | 'timestamp' | 'userName'>[]>([]);
     const [loadingHistory, setLoadingHistory] = useState(true);
     const [teamLeader, setTeamLeader] = useState<TeamLeaderInfo | null>(null);
     const [loadingTL, setLoadingTL] = useState(true);
 
     // Wallet State
-    const [walletTxns, setWalletTxns] = useState<any[]>([]); // Use any to support both type and transaction_type temporarily
+    const [walletTxns, setWalletTxns] = useState<LedgerEntry[]>([]);
     const [loadingWallet, setLoadingWallet] = useState(false);
     const [walletBalance, setWalletBalance] = useState(rider.walletAmount);
 
@@ -94,8 +97,7 @@ const RiderDetailsModal: React.FC<RiderDetailsModalProps> = ({ rider, onClose, o
             if (error) throw error;
 
             setDisplayAllotmentDate(selectedAllotmentDate);
-            rider.allotmentDate = selectedAllotmentDate;
-            (rider as any).allotment_date = selectedAllotmentDate;
+            invalidateDbCache('riders');
             setIsEditingAllotment(false);
 
             await logActivity({
@@ -131,6 +133,7 @@ const RiderDetailsModal: React.FC<RiderDetailsModalProps> = ({ rider, onClose, o
 
             if (error) throw error;
 
+            invalidateDbCache('riders');
             setDisplaySubmissionDate(selectedDate);
             setIsEditingSubmission(false);
 
@@ -163,65 +166,14 @@ const RiderDetailsModal: React.FC<RiderDetailsModalProps> = ({ rider, onClose, o
 
     // Photo Upload State
     const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
-    const [riderPhoto, setRiderPhoto] = useState<string | undefined>(rider.photoUrl || (rider as any).photo_url);
+    const [riderPhoto, setRiderPhoto] = useState<string | undefined>(rider.photoUrl || rider.photo_url);
 
     // AI Star Rating State
     const [starRating, setStarRating] = useState<StarRatingResult | null>(null);
     const [showRatingModal, setShowRatingModal] = useState(false);
 
-    // Risk Matrix Exclusion Flags State
-    const [isStolen, setIsStolen] = useState<boolean>(Boolean(rider?.isStolen || (rider as any)?.is_stolen));
-    const [isCompanyTagged, setIsCompanyTagged] = useState<boolean>(Boolean(rider?.isCompanyTagged || (rider as any)?.is_company_tagged));
-
     useEffect(() => {
-        if (rider) {
-            const stolenFlag = rider.isStolen !== undefined ? Boolean(rider.isStolen) : Boolean((rider as any).is_stolen);
-            const companyFlag = rider.isCompanyTagged !== undefined ? Boolean(rider.isCompanyTagged) : Boolean((rider as any).is_company_tagged);
-            setIsStolen(stolenFlag);
-            setIsCompanyTagged(companyFlag);
-        }
-    }, [rider?.id, rider?.isStolen, (rider as any)?.is_stolen, rider?.isCompanyTagged, (rider as any)?.is_company_tagged]);
-
-    const handleToggleExclusion = async (field: 'is_stolen' | 'is_company_tagged', currentVal: boolean) => {
-        const newVal = !currentVal;
-        if (field === 'is_stolen') {
-            setIsStolen(newVal);
-            rider.isStolen = newVal;
-            (rider as any).is_stolen = newVal;
-        }
-        if (field === 'is_company_tagged') {
-            setIsCompanyTagged(newVal);
-            rider.isCompanyTagged = newVal;
-            (rider as any).is_company_tagged = newVal;
-        }
-
-        try {
-            const { error } = await supabase
-                .from('riders')
-                .update({ [field]: newVal })
-                .eq('id', rider.id);
-
-            if (error) throw error;
-            toast.success(`Rider ${field === 'is_stolen' ? 'Stolen vehicle flag' : 'Company tagged flag'} updated`);
-            onUpdate?.();
-        } catch (err: any) {
-            console.error("Failed to update rider exclusion flag:", err);
-            if (field === 'is_stolen') {
-                setIsStolen(currentVal);
-                rider.isStolen = currentVal;
-                (rider as any).is_stolen = currentVal;
-            }
-            if (field === 'is_company_tagged') {
-                setIsCompanyTagged(currentVal);
-                rider.isCompanyTagged = currentVal;
-                (rider as any).is_company_tagged = currentVal;
-            }
-            toast.error("Failed to update flag");
-        }
-    };
-
-    useEffect(() => {
-        const initialPhoto = rider.photoUrl || (rider as any).photo_url;
+        const initialPhoto = rider.photoUrl || rider.photo_url;
         setRiderPhoto(initialPhoto);
 
         if (rider?.id) {
@@ -233,8 +185,7 @@ const RiderDetailsModal: React.FC<RiderDetailsModalProps> = ({ rider, onClose, o
                 .then(({ data }) => {
                     if (data?.photo_url) {
                         setRiderPhoto(data.photo_url);
-                        rider.photoUrl = data.photo_url;
-                        (rider as any).photo_url = data.photo_url;
+
                     }
                 });
         }
@@ -242,7 +193,6 @@ const RiderDetailsModal: React.FC<RiderDetailsModalProps> = ({ rider, onClose, o
 
     useEffect(() => {
         if (rider) {
-            setScore(AIService.calculateRiderScore(rider));
             fetchHistory();
             fetchTeamLeaderDetails();
             if (activeTab === 'wallet') {
@@ -260,12 +210,12 @@ const RiderDetailsModal: React.FC<RiderDetailsModalProps> = ({ rider, onClose, o
         try {
             const { data } = await supabase
                 .from('activity_logs')
-                .select('id, action_type, details, timestamp, performed_by, performed_by_name') // ✅ EGRESS
+                .select('id, actionType:action_type, details, timestamp, userName:user_name') // ✅ EGRESS
                 .eq('target_id', rider.id)
                 .order('timestamp', { ascending: false })
                 .limit(20);
 
-            if (data) setHistory(data as unknown as ActivityLog[]);
+            if (data) setHistory(data);
         } catch (error) {
             console.error("Error fetching history:", error);
         } finally {
@@ -285,7 +235,7 @@ const RiderDetailsModal: React.FC<RiderDetailsModalProps> = ({ rider, onClose, o
 
 
             if (error) throw error;
-            setWalletTxns((data || []) as unknown as LedgerEntry[]);
+            setWalletTxns(data || []);
         } catch (error) {
             console.error("Error fetching wallet ledger:", error);
             toast.error("Failed to load wallet history");
@@ -305,7 +255,7 @@ const RiderDetailsModal: React.FC<RiderDetailsModalProps> = ({ rider, onClose, o
         try {
             const { data, error } = await supabase
                 .from('users')
-                .select('fullName, mobile')
+                .select('fullName:full_name, mobile')
                 .eq('id', rider.teamLeaderId)
                 .single();
 
@@ -387,7 +337,10 @@ ${new Date().toLocaleString('en-IN')}`;
         const toastId = toast.loading(activeTab === 'idcard' ? 'Generating ID Card...' : 'Generating Card...');
 
         try {
-            if (typeof window !== 'undefined' && (window as any).html2canvas) {
+            const capture = (window as Window & {
+                html2canvas?: (node: HTMLElement, options: Record<string, unknown>) => Promise<HTMLCanvasElement>;
+            }).html2canvas;
+            if (capture) {
                 // Safely expand DOM bounds without breaking html2canvas layout flow
                 const originalStyle = activeRef.current.style.cssText;
                 const originalClasses = activeRef.current.className;
@@ -447,7 +400,7 @@ ${new Date().toLocaleString('en-IN')}`;
                 const isDark = document.documentElement.classList.contains('dark');
                 const bgColor = activeTab === 'idcard' ? null : (isDark ? '#020617' : '#ffffff'); // slate-950 or white
 
-                const canvas = await (window as any).html2canvas(activeRef.current, {
+                const canvas = await capture(activeRef.current, {
                     backgroundColor: bgColor,
                     scale: 2, // 2 is stable, 3 causes memory limits on mobile triggering clip bugs
                     logging: false,
@@ -555,12 +508,13 @@ ${new Date().toLocaleString('en-IN')}`;
 
             if (updateError) throw updateError;
 
+            invalidateDbCache('riders');
             setRiderPhoto(publicUrl);
             toast.success('Photo updated successfully!', { id: toastId });
             onUpdate?.();
-        } catch (error: any) {
+        } catch (error) {
             console.error('Error uploading photo:', error);
-            toast.error(error.message || 'Failed to upload photo', { id: toastId });
+            toast.error(error instanceof Error ? error.message : 'Failed to upload photo', { id: toastId });
         } finally {
             setIsUploadingPhoto(false);
         }
@@ -685,7 +639,7 @@ ${new Date().toLocaleString('en-IN')}`;
                             {[
                                 { label: 'Call', icon: <Phone size={13} />, onClick: () => handleAction('call'), cls: 'bg-white/10 hover:bg-white/20' },
                                 { label: 'WhatsApp', icon: <MessageCircle size={13} />, onClick: () => handleAction('whatsapp'), cls: 'bg-emerald-500/25 hover:bg-emerald-500/40' },
-                                { label: 'Share Image', icon: <Download size={13} />, onClick: handleDownloadCard, cls: 'bg-indigo-500/25 hover:bg-indigo-500/40 ring-1 ring-indigo-400/30' },
+                                { label: 'Share Image', icon: <Download size={13} />, onClick: () => handleDownloadCard(), cls: 'bg-indigo-500/25 hover:bg-indigo-500/40 ring-1 ring-indigo-400/30' },
                                 ...(rider.status === 'active' && rider.walletAmount < 0 ? [{ label: 'Payment Req', icon: <AlertTriangle size={13} />, onClick: () => setReminderModalType('warning'), cls: 'bg-red-500/25 hover:bg-red-500/40' }] : []),
                                 ...(rider.status === 'active' && rider.walletAmount >= 0 && rider.walletAmount < 250 ? [{ label: 'Low Bal Msg', icon: <MessageCircle size={13} />, onClick: () => setReminderModalType('low_balance'), cls: 'bg-orange-500/25 hover:bg-orange-500/40' }] : []),
                             ].map(({ label, icon, onClick, cls }) => (
@@ -900,32 +854,8 @@ ${new Date().toLocaleString('en-IN')}`;
                                         </h4>
                                         <span className="text-[10px] text-purple-600 dark:text-purple-400 bg-purple-500/10 border border-purple-500/20 px-2 py-0.5 rounded-full font-mono">Admin Only</span>
                                     </div>
-                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                                        <div
-                                            onClick={() => handleToggleExclusion('is_stolen', isStolen)}
-                                            className="flex items-center justify-between p-2.5 rounded-xl bg-accent/30 border border-border/40 cursor-pointer hover:bg-accent/50 transition-all select-none"
-                                        >
-                                            <span className="text-xs font-medium text-foreground">Stolen / Theft Vehicle</span>
-                                            <input
-                                                type="checkbox"
-                                                checked={isStolen}
-                                                readOnly
-                                                className="w-4 h-4 rounded accent-purple-600 focus:ring-purple-500 cursor-pointer pointer-events-none"
-                                            />
-                                        </div>
-                                        <div
-                                            onClick={() => handleToggleExclusion('is_company_tagged', isCompanyTagged)}
-                                            className="flex items-center justify-between p-2.5 rounded-xl bg-accent/30 border border-border/40 cursor-pointer hover:bg-accent/50 transition-all select-none"
-                                        >
-                                            <span className="text-xs font-medium text-foreground">Company Tagged (Blinkit/Zomato)</span>
-                                            <input
-                                                type="checkbox"
-                                                checked={isCompanyTagged}
-                                                readOnly
-                                                className="w-4 h-4 rounded accent-purple-600 focus:ring-purple-500 cursor-pointer pointer-events-none"
-                                            />
-                                        </div>
-                                    </div>
+                                    <RiderExclusionControls key={rider.id} riderId={rider.id}
+                                        onSaved={onFlagsSaved ?? (() => onUpdate?.())} />
                                 </div>
                             )}
 
@@ -974,9 +904,12 @@ ${new Date().toLocaleString('en-IN')}`;
                                         <button onClick={async () => {
                                             const tid = toast.loading('Recalculating...');
                                             try {
-                                                await supabase.rpc('sync_wallet_balance_for_rider', { p_rider_id: rider.id });
-                                                const { data } = await supabase.rpc('calculate_rider_balance', { p_rider_id: rider.id });
-                                                setWalletBalance(data);
+                                                const { error: syncError } = await supabase.rpc('sync_wallet_balance_for_rider', { p_rider_id: rider.id });
+                                                if (syncError) throw syncError;
+                                                const { data, error } = await supabase.rpc('calculate_rider_balance', { p_rider_id: rider.id });
+                                                if (error || data == null || !Number.isFinite(Number(data))) throw error ?? new Error('Invalid balance');
+                                                setWalletBalance(Number(data));
+                                                invalidateDbCache('riders');
                                                 toast.success('Balance updated!', { id: tid });
                                                 fetchWalletHistory();
                                             } catch {

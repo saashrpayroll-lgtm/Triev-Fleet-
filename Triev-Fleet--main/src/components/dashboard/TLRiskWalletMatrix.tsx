@@ -1,6 +1,6 @@
 import { activeMatrixRiders, exclusionLabels, readExclusions, type MatrixExclusions } from '@/utils/matrixExclusions';
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useCallback, useState, useEffect, useMemo } from 'react';
 import { motion } from 'framer-motion';
 import { 
     Search, FileSpreadsheet, FileText, 
@@ -21,6 +21,54 @@ import { parseIndianDate, getValidAllotmentDate } from '@/utils/dateUtils';
 import { generateRiskMatrixWhatsAppDigest, shareWhatsAppDigest } from '@/utils/whatsappUtils';
 import { getCallLink, getWhatsAppLink } from '@/utils/validationUtils';
 
+type MatrixUser = {
+    id: string; user_id?: string; email?: string; username?: string; role: string;
+    full_name?: string; reporting_manager?: string; status?: string;
+};
+type MatrixRider = Partial<Rider> & {
+    id: string; team_leader_id?: string; team_leader_name?: string; team_leader?: string;
+    wallet_amount?: number; wallet_balance?: number; reporting_manager?: string;
+    rm_name?: string; reportingManager?: string; skip_manager?: string; city_ops_name?: string;
+    cityOps?: string; is_stolen?: boolean; is_company_tagged?: boolean; allotment_date?: string;
+    created_at?: string; updated_at?: string; triev_id?: string; rider_name?: string;
+    mobile_number?: string; chassis_number?: string; client_name?: Rider['clientName'];
+};
+type Snapshot = {
+    snapshot_date: string; city_ops_name: string; rm_name: string; tl_name: string;
+    active_riders: number; negative_count: number; range_0_250_count: number;
+    negative_pct: number; range_0_250_pct: number;
+};
+
+// Calculate Today IST & Yesterday IST for New Allotment Filter
+const isNewAllotment = (allotmentDateStr?: string) => {
+    if (!allotmentDateStr) return false;
+    try {
+        const parsedIso = parseIndianDate(allotmentDateStr) || allotmentDateStr;
+        const allotmentDate = new Date(parsedIso);
+        if (isNaN(allotmentDate.getTime())) return false;
+
+        const now = new Date();
+        // Hour difference safeguard (0 to 48 hours)
+        const diffHours = (now.getTime() - allotmentDate.getTime()) / (1000 * 60 * 60);
+        if (diffHours >= -2 && diffHours <= 48) return true;
+
+        // Calendar day difference in IST
+        const nowIstStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(now);
+        const allotmentIstStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(allotmentDate);
+
+        const [nY, nM, nD] = nowIstStr.split('-').map(Number);
+        const [aY, aM, aD] = allotmentIstStr.split('-').map(Number);
+
+        const nDate = Date.UTC(nY, nM - 1, nD);
+        const aDate = Date.UTC(aY, aM - 1, aD);
+
+        const dayDiff = Math.round((nDate - aDate) / (1000 * 60 * 60 * 24));
+        return dayDiff >= 0 && dayDiff <= 1; // 0 = Today IST, 1 = Yesterday IST
+    } catch {
+        return false;
+    }
+};
+
 const settingsKey = 'tl_matrix_exclusions';
 const exclusionKeys = Object.keys(exclusionLabels) as (keyof MatrixExclusions)[];
 
@@ -40,11 +88,11 @@ const TLRiskWalletMatrix: React.FC<TLRiskWalletMatrixProps> = ({ className = '' 
     const { userData } = useSupabaseAuth();
 
     // Data States
-    const [riders, setRiders] = useState<any[]>([]);
-    const [users, setUsers] = useState<any[]>([]);
+    const [riders, setRiders] = useState<MatrixRider[]>([]);
+    const [users, setUsers] = useState<MatrixUser[]>([]);
     const [loading, setLoading] = useState(true);
     const [refreshing, setRefreshing] = useState(false);
-    const [snapshots, setSnapshots] = useState<any[]>([]);
+    const [snapshots, setSnapshots] = useState<Snapshot[]>([]);
 
     const isAdmin = userData?.role === 'admin';
 
@@ -123,8 +171,8 @@ const TLRiskWalletMatrix: React.FC<TLRiskWalletMatrixProps> = ({ className = '' 
     };
 
     // Modal States for Rider Drill-Down
-    const [selectedCellRiders, setSelectedCellRiders] = useState<Rider[] | null>(null);
-    const [cellModalTitle, setCellModalTitle] = useState<string>('');
+    type CellType = 'negative' | 'range0To250' | 'all';
+    const [selectedCell, setSelectedCell] = useState<{ row: TLRiskMatrixRow; type: CellType } | null>(null);
     const [detailRider, setDetailRider] = useState<Rider | null>(null);
 
     // Sort State
@@ -137,8 +185,8 @@ const TLRiskWalletMatrix: React.FC<TLRiskWalletMatrixProps> = ({ className = '' 
         else setRefreshing(true);
         try {
             // 1. Fetch all active riders with paginated helper (only actual columns existing in DB)
-            let ridersData: any[] | null = null;
-            let ridersErr: any = null;
+            let ridersData: MatrixRider[] | null = null;
+            let ridersErr: unknown = null;
 
             // Attempt with exclusion flags (is_stolen, is_company_tagged)
             const primaryColumns = 'id, rider_name, triev_id, mobile_number, team_leader_id, team_leader_name, status, wallet_amount, allotment_date, chassis_number, is_stolen, is_company_tagged, client_name, created_at';
@@ -168,28 +216,7 @@ const TLRiskWalletMatrix: React.FC<TLRiskWalletMatrixProps> = ({ className = '' 
 
             // Synchronize drill-down list and inspect rider modal with fresh fetched DB data
             if (ridersData && ridersData.length > 0) {
-                const freshMap = new Map<string, any>(ridersData.map((rd: any) => [rd.id, rd]));
-
-                setSelectedCellRiders(prevList => {
-                    if (!prevList) return null;
-                    return prevList.map(oldR => {
-                        const fresh = freshMap.get(oldR.id);
-                        if (!fresh) return oldR;
-                        const isStolenVal = fresh.is_stolen !== undefined && fresh.is_stolen !== null ? Boolean(fresh.is_stolen) : Boolean(oldR.isStolen);
-                        const isCompVal = fresh.is_company_tagged !== undefined && fresh.is_company_tagged !== null ? Boolean(fresh.is_company_tagged) : Boolean(oldR.isCompanyTagged);
-                        const freshAllot = fresh.allotment_date || fresh.allotmentDate || oldR.allotmentDate;
-                        return {
-                            ...oldR,
-                            isStolen: isStolenVal,
-                            is_stolen: isStolenVal,
-                            isCompanyTagged: isCompVal,
-                            is_company_tagged: isCompVal,
-                            allotment_date: freshAllot,
-                            allotmentDate: freshAllot,
-                            walletAmount: Number(fresh.wallet_amount ?? fresh.walletAmount ?? oldR.walletAmount)
-                        };
-                    });
-                });
+                const freshMap = new Map<string, MatrixRider>(ridersData.map((rd) => [rd.id, rd]));
 
                 setDetailRider(prevDetail => {
                     if (!prevDetail) return null;
@@ -225,7 +252,7 @@ const TLRiskWalletMatrix: React.FC<TLRiskWalletMatrixProps> = ({ className = '' 
             } catch (snapCatchErr) {
                 console.warn("Matrix daily snapshots fetch error (non-fatal):", snapCatchErr);
             }
-        } catch (err: any) {
+        } catch (err) {
             console.error("Failed to load matrix data:", err);
             toast.error("Failed to load TL Risk Matrix data");
         } finally {
@@ -246,8 +273,8 @@ const TLRiskWalletMatrix: React.FC<TLRiskWalletMatrixProps> = ({ className = '' 
 
     // Create User Lookup Maps (ID, User_ID, Email, Username, Full Name & Clean Name)
     const { userMap, userByNameMap } = useMemo(() => {
-        const byId = new Map<string, any>();
-        const byName = new Map<string, any>();
+        const byId = new Map<string, MatrixUser>();
+        const byName = new Map<string, MatrixUser>();
 
         users.forEach(u => {
             if (u.id) byId.set(u.id, u);
@@ -303,36 +330,6 @@ const TLRiskWalletMatrix: React.FC<TLRiskWalletMatrixProps> = ({ className = '' 
         });
     }, [riders, userMap, userByNameMap]);
 
-    // Calculate Today IST & Yesterday IST for New Allotment Filter
-    const isNewAllotment = (allotmentDateStr?: string) => {
-        if (!allotmentDateStr) return false;
-        try {
-            const parsedIso = parseIndianDate(allotmentDateStr) || allotmentDateStr;
-            const allotmentDate = new Date(parsedIso);
-            if (isNaN(allotmentDate.getTime())) return false;
-
-            const now = new Date();
-            // Hour difference safeguard (0 to 48 hours)
-            const diffHours = (now.getTime() - allotmentDate.getTime()) / (1000 * 60 * 60);
-            if (diffHours >= -2 && diffHours <= 48) return true;
-
-            // Calendar day difference in IST
-            const nowIstStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(now);
-            const allotmentIstStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(allotmentDate);
-
-            const [nY, nM, nD] = nowIstStr.split('-').map(Number);
-            const [aY, aM, aD] = allotmentIstStr.split('-').map(Number);
-
-            const nDate = Date.UTC(nY, nM - 1, nD);
-            const aDate = Date.UTC(aY, aM - 1, aD);
-
-            const dayDiff = Math.round((nDate - aDate) / (1000 * 60 * 60 * 24));
-            return dayDiff >= 0 && dayDiff <= 1; // 0 = Today IST, 1 = Yesterday IST
-        } catch {
-            return false;
-        }
-    };
-
     const allActiveRiders = useMemo(
         () => activeMatrixRiders(enrichedRiders, excludeZomatoVIP),
         [enrichedRiders, excludeZomatoVIP]
@@ -340,12 +337,12 @@ const TLRiskWalletMatrix: React.FC<TLRiskWalletMatrixProps> = ({ className = '' 
 
     // A remote settings change can invalidate an already open rider list.
     useEffect(() => {
-        setSelectedCellRiders(null);
+        setSelectedCell(null);
         setDetailRider(null);
     }, [excludeZomatoVIP]);
 
     // Check if a rider passes active exclusion toggles (used ONLY for Risk Metric columns)
-    const passesRiskExclusions = (r: any) => {
+    const passesRiskExclusions = useCallback((r: MatrixRider) => {
         if (excludeNewAllotments && isNewAllotment(r.allotment_date || r.allotmentDate)) {
             return false;
         }
@@ -356,7 +353,7 @@ const TLRiskWalletMatrix: React.FC<TLRiskWalletMatrixProps> = ({ className = '' 
             return false;
         }
         return true;
-    };
+    }, [excludeNewAllotments, excludeStolen, excludeCompanyTagged]);
 
     // Build Live Matrix Rows
     const matrixRows: TLRiskMatrixRow[] = useMemo(() => {
@@ -386,7 +383,7 @@ const TLRiskWalletMatrix: React.FC<TLRiskWalletMatrixProps> = ({ className = '' 
             cityOpsName: string;
             rmName: string;
             tlName: string;
-            matchingActiveRiders: any[];
+            matchingActiveRiders: typeof allActiveRiders;
         }>();
 
         // 1. Seed with active Team Leaders from users table so all assigned TLs are visible
@@ -404,7 +401,7 @@ const TLRiskWalletMatrix: React.FC<TLRiskWalletMatrixProps> = ({ className = '' 
             }
         });
 
-        // 2. Group all active riders into matching TL key (UNFILTERED for Active Rider count parity)
+        // 2. Group all active riders into matching TL key
         allActiveRiders.forEach(r => {
             const cityOpsName = r.cityOpsName || 'Danish Abdulla khan';
             const rmName = r.rmName || 'Saunvir Singh';
@@ -444,7 +441,7 @@ const TLRiskWalletMatrix: React.FC<TLRiskWalletMatrixProps> = ({ className = '' 
         });
 
         return rows;
-    }, [allActiveRiders, selectedWeek, snapshots, users, excludeNewAllotments, excludeStolen, excludeCompanyTagged]);
+    }, [allActiveRiders, selectedWeek, snapshots, users, passesRiskExclusions]);
 
     // Unique Dropdown Options derived directly from matrix rows
     const cityOpsOptions = useMemo(() => {
@@ -477,7 +474,7 @@ const TLRiskWalletMatrix: React.FC<TLRiskWalletMatrixProps> = ({ className = '' 
     // Auto-focus filter for Team Leader, RM, or City Ops logged-in user
     useEffect(() => {
         if (!userData) return;
-        const uObj = userData as any;
+        const uObj = userData as typeof userData & { full_name?: string };
         const role = uObj?.role;
         const userClean = cleanName(uObj?.fullName || uObj?.full_name || uObj?.email || '');
 
@@ -606,7 +603,10 @@ const TLRiskWalletMatrix: React.FC<TLRiskWalletMatrixProps> = ({ className = '' 
     };
 
     // Open Drill-down Rider Modal
-    const handleOpenCellRiders = (row: TLRiskMatrixRow, type: 'negative' | 'range0To250' | 'all') => {
+    const handleOpenCellRiders = (row: TLRiskMatrixRow, type: CellType) => setSelectedCell({ row, type });
+
+    // Derive the drill-down from the same live pool and exclusions as the TL totals.
+    const getCell = ({ row, type }: NonNullable<typeof selectedCell>) => {
         const rowTlClean = cleanName(row.tlName || '');
         const rowOpsClean = cleanName(row.cityOpsName || '');
         const rowRmClean = cleanName(row.rmName || '');
@@ -623,7 +623,7 @@ const TLRiskWalletMatrix: React.FC<TLRiskWalletMatrixProps> = ({ className = '' 
             return matchTl && matchOps && matchRm;
         });
 
-        let result: any[] = groupRiders;
+        let result = groupRiders;
         let title = `${row.tlName} - Active Riders (${groupRiders.length})`;
 
         if (type === 'negative') {
@@ -653,9 +653,11 @@ const TLRiskWalletMatrix: React.FC<TLRiskWalletMatrixProps> = ({ className = '' 
             isCompanyTagged: Boolean(r.isCompanyTagged || r.is_company_tagged)
         }));
 
-        setCellModalTitle(title);
-        setSelectedCellRiders(mappedRiders);
+        return { cellModalTitle: title, selectedCellRiders: mappedRiders };
     };
+    const { cellModalTitle, selectedCellRiders } = selectedCell
+        ? getCell(selectedCell)
+        : { cellModalTitle: '', selectedCellRiders: null };
 
     // One-Click Formatted Excel Export
     const handleExportExcel = async () => {
@@ -772,7 +774,7 @@ const TLRiskWalletMatrix: React.FC<TLRiskWalletMatrixProps> = ({ className = '' 
                 }));
 
             const digestMsg = generateRiskMatrixWhatsAppDigest({
-                senderName: (userData as any)?.fullName || (userData as any)?.name || 'Fleet Admin',
+                senderName: userData?.fullName || (userData as { name?: string } | null)?.name || 'Fleet Admin',
                 senderRole: userData?.role === 'admin' ? 'Super Admin' : userData?.role?.toUpperCase() || 'Operations',
                 totalActiveRiders: summaryStats.totalActiveRiders,
                 totalNegativeCount: summaryStats.totalNegativeCount,
@@ -784,8 +786,8 @@ const TLRiskWalletMatrix: React.FC<TLRiskWalletMatrixProps> = ({ className = '' 
 
             shareWhatsAppDigest(digestMsg);
             toast.success("WhatsApp Risk Digest generated & opened!");
-        } catch (e: any) {
-            toast.error("Failed to generate WhatsApp digest: " + (e.message || 'Unknown error'));
+        } catch (e) {
+            toast.error("Failed to generate WhatsApp digest: " + (e instanceof Error ? e.message : 'Unknown error'));
         }
     };
 
@@ -1265,7 +1267,7 @@ const TLRiskWalletMatrix: React.FC<TLRiskWalletMatrixProps> = ({ className = '' 
                                 <Users className="text-emerald-600 dark:text-emerald-400" size={20} /> {cellModalTitle}
                             </h3>
                             <button
-                                onClick={() => setSelectedCellRiders(null)}
+                                onClick={() => setSelectedCell(null)}
                                 className="px-3.5 py-1.5 rounded-xl bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-bold hover:bg-slate-300 dark:hover:bg-slate-700 transition-all cursor-pointer"
                             >
                                 Close
@@ -1359,6 +1361,10 @@ const TLRiskWalletMatrix: React.FC<TLRiskWalletMatrixProps> = ({ className = '' 
                     rider={detailRider}
                     onClose={() => setDetailRider(null)}
                     onUpdate={() => fetchData(true)}
+                    onFlagsSaved={(id, flags) => {
+                        const updated = { ...flags, isStolen: flags.is_stolen, isCompanyTagged: flags.is_company_tagged };
+                        setRiders(rows => rows.map(row => row.id === id ? { ...row, ...updated } : row));
+                    }}
                 />
             )}
 
