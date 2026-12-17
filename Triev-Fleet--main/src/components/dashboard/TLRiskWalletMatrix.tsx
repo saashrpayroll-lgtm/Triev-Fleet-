@@ -1,4 +1,6 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { activeMatrixRiders, exclusionLabels, readExclusions, type MatrixExclusions } from '@/utils/matrixExclusions';
+
+import React, { useState, useEffect, useMemo } from 'react';
 import { motion } from 'framer-motion';
 import { 
     Search, FileSpreadsheet, FileText, 
@@ -18,6 +20,17 @@ import { fetchAllRidersPaginated, fetchTablePaginated } from '@/utils/dbUtils';
 import { parseIndianDate, getValidAllotmentDate } from '@/utils/dateUtils';
 import { generateRiskMatrixWhatsAppDigest, shareWhatsAppDigest } from '@/utils/whatsappUtils';
 import { getCallLink, getWhatsAppLink } from '@/utils/validationUtils';
+
+const settingsKey = 'tl_matrix_exclusions';
+const exclusionKeys = Object.keys(exclusionLabels) as (keyof MatrixExclusions)[];
+
+function cacheExclusions(value: MatrixExclusions) {
+    try {
+        localStorage.setItem(settingsKey, JSON.stringify(value));
+    } catch {
+        // Global settings still work when browser storage is unavailable.
+    }
+}
 
 export interface TLRiskWalletMatrixProps {
     className?: string;
@@ -43,115 +56,69 @@ const TLRiskWalletMatrix: React.FC<TLRiskWalletMatrixProps> = ({ className = '' 
     const [selectedWeek, setSelectedWeek] = useState<string>('current');
     const [quickFilter, setQuickFilter] = useState<'all' | 'high_risk' | 'low_wallet_risk' | 'zero_negative'>('all');
 
-    // Global Admin Exclusion Settings (Persisted in Supabase DB & synced via Realtime across all panels)
-    const [excludeNewAllotments, setExcludeNewAllotments] = useState<boolean>(() => {
+    const [exclusions, setExclusions] = useState(() => {
         try {
-            const saved = localStorage.getItem('tl_matrix_exclusions');
-            if (saved) return Boolean(JSON.parse(saved).excludeNewAllotments);
-        } catch {}
-        return false;
-    });
-
-    const [excludeStolen, setExcludeStolen] = useState<boolean>(() => {
-        try {
-            const saved = localStorage.getItem('tl_matrix_exclusions');
-            if (saved) return Boolean(JSON.parse(saved).excludeStolen);
-        } catch {}
-        return false;
-    });
-
-    const [excludeCompanyTagged, setExcludeCompanyTagged] = useState<boolean>(() => {
-        try {
-            const saved = localStorage.getItem('tl_matrix_exclusions');
-            if (saved) return Boolean(JSON.parse(saved).excludeCompanyTagged);
-        } catch {}
-        return false;
-    });
-
-    // Sync Global Exclusion Settings with Supabase DB (system_settings table)
-    const fetchGlobalExclusions = useCallback(async () => {
-        try {
-            const { data, error } = await supabase
-                .from('system_settings')
-                .select('value')
-                .eq('key', 'tl_matrix_exclusions')
-                .maybeSingle();
-
-            if (!error && data?.value) {
-                const val = data.value;
-                if (val.excludeNewAllotments !== undefined) setExcludeNewAllotments(Boolean(val.excludeNewAllotments));
-                if (val.excludeStolen !== undefined) setExcludeStolen(Boolean(val.excludeStolen));
-                if (val.excludeCompanyTagged !== undefined) setExcludeCompanyTagged(Boolean(val.excludeCompanyTagged));
-                try { localStorage.setItem('tl_matrix_exclusions', JSON.stringify(val)); } catch {}
-            }
-        } catch (err) {
-            console.error("Failed to load global matrix exclusions from DB:", err);
+            return readExclusions(JSON.parse(localStorage.getItem(settingsKey) || '{}'));
+        } catch {
+            return readExclusions();
         }
-    }, []);
+    });
+    const { excludeNewAllotments, excludeStolen, excludeCompanyTagged, excludeZomatoVIP } = exclusions;
+    const [settingsBusy, setSettingsBusy] = useState(true);
 
-    // Realtime Listener for Global Exclusion Updates by Admin across all user panels
     useEffect(() => {
-        fetchGlobalExclusions();
-
-        const channel = supabase
-            .channel('tl-matrix-global-settings')
+        let mounted = true;
+        let receivedUpdate = false;
+        const apply = (value: Partial<MatrixExclusions>) => {
+            const next = readExclusions(value);
+            setExclusions(next);
+            cacheExclusions(next);
+        };
+        const channel = supabase.channel('tl-matrix-global-settings')
             .on('postgres_changes', {
-                event: '*',
-                schema: 'public',
-                table: 'system_settings',
-                filter: 'key=eq.tl_matrix_exclusions'
-            }, (payload: any) => {
-                if (payload.new?.value) {
-                    const val = payload.new.value;
-                    if (val.excludeNewAllotments !== undefined) setExcludeNewAllotments(Boolean(val.excludeNewAllotments));
-                    if (val.excludeStolen !== undefined) setExcludeStolen(Boolean(val.excludeStolen));
-                    if (val.excludeCompanyTagged !== undefined) setExcludeCompanyTagged(Boolean(val.excludeCompanyTagged));
-                    try { localStorage.setItem('tl_matrix_exclusions', JSON.stringify(val)); } catch {}
+                event: '*', schema: 'public', table: 'system_settings', filter: 'key=eq.' + settingsKey
+            }, payload => {
+                if (mounted && 'value' in payload.new) {
+                    receivedUpdate = true;
+                    apply(payload.new.value);
                 }
-            })
-            .subscribe();
+            }).subscribe();
 
+        async function loadSettings() {
+            try {
+                const { data, error } = await supabase.from('system_settings')
+                    .select('value').eq('key', settingsKey).maybeSingle();
+                if (error) throw error;
+                if (mounted && !receivedUpdate) apply(data?.value ?? {});
+            } catch (error) {
+                console.warn('Using cached matrix settings', error);
+            } finally {
+                if (mounted) setSettingsBusy(false);
+            }
+        }
+        void loadSettings();
         return () => {
+            mounted = false;
             supabase.removeChannel(channel);
         };
-    }, [fetchGlobalExclusions]);
+    }, []);
 
-    // Admin Toggle Handler (Persists to Supabase DB & Broadcasts via Realtime to all user sessions)
-    const handleToggleExclusion = async (key: 'newAllotments' | 'stolen' | 'company') => {
-        if (!isAdmin) return;
-
-        let nextNew = excludeNewAllotments;
-        let nextStolen = excludeStolen;
-        let nextCompany = excludeCompanyTagged;
-
-        if (key === 'newAllotments') { nextNew = !excludeNewAllotments; setExcludeNewAllotments(nextNew); }
-        if (key === 'stolen') { nextStolen = !excludeStolen; setExcludeStolen(nextStolen); }
-        if (key === 'company') { nextCompany = !excludeCompanyTagged; setExcludeCompanyTagged(nextCompany); }
-
-        const payload = {
-            excludeNewAllotments: nextNew,
-            excludeStolen: nextStolen,
-            excludeCompanyTagged: nextCompany
-        };
-
+    const handleToggleExclusion = async (key: keyof MatrixExclusions) => {
+        if (!isAdmin || settingsBusy) return;
+        const next = { ...exclusions, [key]: !exclusions[key] };
+        setSettingsBusy(true);
+        setExclusions(next);
+        cacheExclusions(next);
         try {
-            localStorage.setItem('tl_matrix_exclusions', JSON.stringify(payload));
-            
-            const { error } = await supabase
-                .from('system_settings')
-                .upsert({
-                    key: 'tl_matrix_exclusions',
-                    value: payload,
-                    updated_at: new Date().toISOString()
-                });
-
-            if (error) {
-                console.warn("Falling back to local persistence:", error);
-            } else {
-                toast.success("Global Risk Matrix Exclusions updated and synced across all user panels!");
-            }
-        } catch (err) {
-            console.error("Error persisting matrix exclusion setting:", err);
+            const { error } = await supabase.from('system_settings').upsert({
+                key: settingsKey, value: next, updated_at: new Date().toISOString()
+            });
+            if (error) throw error;
+            toast.success('Global Risk Matrix exclusions saved.');
+        } catch {
+            toast.warning('Exclusions applied here only. Global settings could not be saved.');
+        } finally {
+            setSettingsBusy(false);
         }
     };
 
@@ -366,13 +333,16 @@ const TLRiskWalletMatrix: React.FC<TLRiskWalletMatrixProps> = ({ className = '' 
         }
     };
 
-    // Filter Raw Active Riders (Unfiltered by Exclusion Toggles for Active Count Parity)
-    const allActiveRiders = useMemo(() => {
-        return enrichedRiders.filter(r => {
-            const status = String(r.status || '').toLowerCase().trim();
-            return status === 'active';
-        });
-    }, [enrichedRiders]);
+    const allActiveRiders = useMemo(
+        () => activeMatrixRiders(enrichedRiders, excludeZomatoVIP),
+        [enrichedRiders, excludeZomatoVIP]
+    );
+
+    // A remote settings change can invalidate an already open rider list.
+    useEffect(() => {
+        setSelectedCellRiders(null);
+        setDetailRider(null);
+    }, [excludeZomatoVIP]);
 
     // Check if a rider passes active exclusion toggles (used ONLY for Risk Metric columns)
     const passesRiskExclusions = (r: any) => {
@@ -449,7 +419,7 @@ const TLRiskWalletMatrix: React.FC<TLRiskWalletMatrixProps> = ({ className = '' 
 
         const rows: TLRiskMatrixRow[] = [];
         map.forEach(group => {
-            const activeRiders = group.matchingActiveRiders.length; // 100% Matches My Riders!
+            const activeRiders = group.matchingActiveRiders.length;
             
             // Risk metrics apply exclusion toggles strictly on the active rider pool
             const riskFilteredRiders = group.matchingActiveRiders.filter(passesRiskExclusions);
@@ -925,51 +895,31 @@ const TLRiskWalletMatrix: React.FC<TLRiskWalletMatrixProps> = ({ className = '' 
                                 <span>Risk Matrix Exclusion Controls</span>
                                 <span className="text-[9px] bg-purple-500/20 text-purple-600 dark:text-purple-300 border border-purple-500/30 px-2 py-0.5 rounded-full font-mono font-bold">Admin</span>
                             </h4>
-                            <p className="text-[10px] sm:text-[11px] text-muted-foreground font-medium">Configure global exclusion parameters across all user panels</p>
+                            <p className="text-[10px] sm:text-[11px] text-muted-foreground font-medium">Zomato VIP removes P6DSVFMSP riders from live active counts and wallet risk. Other options affect risk only.</p>
                         </div>
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 w-full lg:w-auto text-xs">
-                        <div 
-                            onClick={() => handleToggleExclusion('newAllotments')}
-                            className={`flex items-center gap-2 px-3 py-2 rounded-xl border cursor-pointer select-none transition-all shadow-sm font-bold min-h-[40px] ${excludeNewAllotments ? 'bg-purple-600 text-white border-purple-500 shadow-purple-500/20' : 'bg-slate-100 dark:bg-slate-800/90 border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-200 dark:hover:bg-slate-700'}`}
-                        >
-                            <input
-                                type="checkbox"
-                                checked={excludeNewAllotments}
-                                readOnly
-                                className="w-4 h-4 rounded accent-purple-600 pointer-events-none"
-                            />
-                            <span className="truncate">New Allotments (&le; 36h)</span>
-                        </div>
-
-                        <div 
-                            onClick={() => handleToggleExclusion('stolen')}
-                            className={`flex items-center gap-2 px-3 py-2 rounded-xl border cursor-pointer select-none transition-all shadow-sm font-bold min-h-[40px] ${excludeStolen ? 'bg-purple-600 text-white border-purple-500 shadow-purple-500/20' : 'bg-slate-100 dark:bg-slate-800/90 border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-200 dark:hover:bg-slate-700'}`}
-                        >
-                            <input
-                                type="checkbox"
-                                checked={excludeStolen}
-                                readOnly
-                                className="w-4 h-4 rounded accent-purple-600 pointer-events-none"
-                            />
-                            <span className="truncate">Stolen Vehicles</span>
-                        </div>
-
-                        <div 
-                            onClick={() => handleToggleExclusion('company')}
-                            className={`flex items-center gap-2 px-3 py-2 rounded-xl border cursor-pointer select-none transition-all shadow-sm font-bold min-h-[40px] ${excludeCompanyTagged ? 'bg-purple-600 text-white border-purple-500 shadow-purple-500/20' : 'bg-slate-100 dark:bg-slate-800/90 border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-200 dark:hover:bg-slate-700'}`}
-                        >
-                            <input
-                                type="checkbox"
-                                checked={excludeCompanyTagged}
-                                readOnly
-                                className="w-4 h-4 rounded accent-purple-600 pointer-events-none"
-                            />
-                            <span className="truncate">Company Tagged</span>
-                        </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2 text-xs shrink-0">
+                        {exclusionKeys.map(key => (
+                            <label key={key} className={`flex items-center gap-2 px-3 py-2 rounded-xl border cursor-pointer font-bold min-h-[40px] ${exclusions[key]
+                                ? 'bg-purple-600 text-white border-purple-500'
+                                : 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100'}`}>
+                                <input type="checkbox" checked={exclusions[key]} disabled={settingsBusy}
+                                    onChange={() => handleToggleExclusion(key)}
+                                    className="w-4 h-4 rounded accent-purple-600" />
+                                {exclusionLabels[key]}
+                            </label>
+                        ))}
                     </div>
                 </GlassCard>
+            )}
+
+            {excludeZomatoVIP && (
+                <p role="status" className="text-xs font-semibold text-purple-700 dark:text-purple-300">
+                    {selectedWeek !== 'current' && snapshots.length > 0
+                        ? 'Historical totals are unchanged. Zomato VIP is excluded from live rider lists only.'
+                        : 'Zomato VIP excluded from live rider counts and wallet risk.'}
+                </p>
             )}
 
             {/* ── ADVANCED FILTER TOOLBAR & ONE-CLICK EXPORT (PWA & MOBILE OPTIMIZED) ── */}
