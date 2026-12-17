@@ -2,6 +2,8 @@ import { supabase } from '@/config/supabase';
 import { syncGoogleSheet } from '@/utils/googleSheetsUtils';
 import { ImportSummary, RiderImportConfig } from '@/types';
 
+export const syncMinutes = (minutes?: number) => Math.max(30, Number(minutes) || 30);
+
 export interface LiveSyncEngineStatus {
     isSyncing: boolean;
     lastSyncTime: Date | null;
@@ -35,7 +37,10 @@ class LiveSheetAutoSyncService {
     private activeUserName: string | null = null;
     private realtimeChannel: any = null;
 
-    private constructor() {
+    private remoteLockUntil = 0;
+    private claiming = false;
+
+    private attachListeners() {
         if (typeof window !== 'undefined') {
             window.addEventListener('storage', this.handleStorageEvent);
             document.addEventListener('visibilitychange', this.handleVisibilityChange);
@@ -74,11 +79,17 @@ class LiveSheetAutoSyncService {
     }
 
     public destroy() {
+        this.initialized = false;
+        this.remoteLockUntil = 0;
+        this.config = null;
+        this.activeUserId = null;
+        this.activeUserName = null;
+        this.lastSyncTime = null;
         if (this.realtimeChannel) {
             supabase.removeChannel(this.realtimeChannel);
             this.realtimeChannel = null;
         }
-        if (this.syncIntervalTimer) clearInterval(this.syncIntervalTimer);
+        if (this.syncIntervalTimer) clearTimeout(this.syncIntervalTimer);
         if (this.countdownTimer) clearInterval(this.countdownTimer);
         if (typeof window !== 'undefined') {
             window.removeEventListener('storage', this.handleStorageEvent);
@@ -92,15 +103,15 @@ class LiveSheetAutoSyncService {
 
         if (!this.initialized) {
             this.initialized = true;
+            this.attachListeners();
             await this.loadConfigFromDatabase();
             await this.loadSyncStatusFromDatabase();
             this.restartTimers();
 
             // Passive Catch-up sync on session start
             if (this.config?.enabled && this.config?.sheetId) {
-                // ✅ EGRESS: Default fallback 15 min (was 2 min). Prevents aggressive syncing
                 // when admin hasn't explicitly configured an interval.
-                const intervalMs = (this.config.syncIntervalMinutes || 15) * 60 * 1000;
+                const intervalMs = syncMinutes(this.config.syncIntervalMinutes) * 60 * 1000;
                 if (!this.lastSyncTime || (Date.now() - this.lastSyncTime.getTime() > intervalMs)) {
                     this.executeAutoSync().catch(err => {
                         console.warn("Passive catch-up sync skipped or failed:", err);
@@ -120,12 +131,13 @@ class LiveSheetAutoSyncService {
 
     public getStatus(): LiveSyncEngineStatus {
         let healthState: 'active' | 'paused' | 'syncing' | 'error' = 'paused';
-        if (this.isSyncing) healthState = 'syncing';
+        const busy = this.isSyncing || this.remoteLockUntil > Date.now();
+        if (busy) healthState = 'syncing';
         else if (this.syncError) healthState = 'error';
         else if (this.config?.enabled) healthState = 'active';
 
         return {
-            isSyncing: this.isSyncing,
+            isSyncing: busy,
             lastSyncTime: this.lastSyncTime,
             nextSyncTime: this.nextSyncTime,
             nextSyncCountdown: this.nextSyncCountdown,
@@ -186,8 +198,8 @@ class LiveSheetAutoSyncService {
         if (val.syncError !== undefined) this.syncError = val.syncError;
         if (val.lastSummary) this.lastSummary = val.lastSummary;
         if (val.scannedCount !== undefined) this.scannedCount = val.scannedCount;
-        if (val.status === 'syncing') this.isSyncing = true;
-        else if (val.status === 'active' || val.status === 'error' || val.status === 'paused') this.isSyncing = false;
+        this.remoteLockUntil = val.status === 'syncing' ? Date.parse(val.lockedUntil) || 0 : 0;
+        if (val.lastSyncTime && val.status !== 'syncing') this.restartTimers();
         this.notifyListeners();
     }
 
@@ -211,70 +223,72 @@ class LiveSheetAutoSyncService {
     }
 
     public restartTimers() {
-        if (this.syncIntervalTimer) clearInterval(this.syncIntervalTimer);
+        if (this.syncIntervalTimer) clearTimeout(this.syncIntervalTimer);
         if (this.countdownTimer) clearInterval(this.countdownTimer);
 
-        if (!this.config?.enabled || !this.config.sheetId) {
+        if (!this.initialized || !this.config?.enabled || !this.config.sheetId) {
             this.nextSyncTime = null;
             this.nextSyncCountdown = 0;
             this.notifyListeners();
             return;
         }
 
-        // ✅ EGRESS: Default fallback 15 min, enforced minimum floor of 15 min for automated polling.
-        const intervalMinutes = Math.max(15, this.config.syncIntervalMinutes || 15);
+        const intervalMinutes = syncMinutes(this.config.syncIntervalMinutes);
         const intervalMs = intervalMinutes * 60 * 1000;
-        this.nextSyncTime = new Date(Date.now() + intervalMs);
-        this.nextSyncCountdown = Math.floor(intervalMs / 1000);
-
-        // ✅ EGRESS OPTIMIZED: Countdown tick every 30s instead of every 1s.
-        // UI shows approximate remaining time. 1s tick caused 60x unnecessary renders/min.
+        const now = Date.now();
+        const due = (this.lastSyncTime?.getTime() || now) + intervalMs;
+        const delay = due > now ? due - now : intervalMs;
+        this.nextSyncTime = new Date(now + delay);
+        this.nextSyncCountdown = Math.ceil(delay / 1000);
         this.countdownTimer = setInterval(() => {
-            const TICK_S = 30;
-            if (this.nextSyncCountdown > TICK_S) {
-                this.nextSyncCountdown -= TICK_S;
-            } else {
-                this.nextSyncCountdown = Math.floor(intervalMs / 1000);
+            if (this.nextSyncTime) {
+                this.nextSyncCountdown = Math.max(0, Math.ceil((this.nextSyncTime.getTime() - Date.now()) / 1000));
+                this.notifyListeners();
             }
-            this.notifyListeners();
         }, 30_000);
 
-        // Background interval trigger — skips execution if tab is hidden
-        this.syncIntervalTimer = setInterval(() => {
-            if (typeof document !== 'undefined' && document.hidden) {
-                return;
-            }
-            this.executeAutoSync();
-        }, intervalMs);
+        this.syncIntervalTimer = setTimeout(() => {
+            // Keep a fallback scheduled even if this attempt is skipped or locked.
+            this.restartTimers();
+            this.executeAutoSync().catch(() => {});
+        }, delay);
 
         this.notifyListeners();
     }
 
-    private async acquireLock(): Promise<boolean> {
+    private async acquireLock(manual: boolean): Promise<boolean> {
         try {
-            const { data } = await supabase
+            const { data, error } = await supabase
                 .from('system_settings')
                 .select('value')
                 .eq('key', 'last_sheet_sync_status')
                 .maybeSingle();
 
+            if (error) throw error;
             const current = data?.value || {};
+            // A different admin or the server may have finished since this tab last synced.
+            if (!manual && current.lastSyncTime && this.config &&
+                Date.now() - Date.parse(current.lastSyncTime) < syncMinutes(this.config.syncIntervalMinutes) * 60000) {
+                this.applySyncStatusFromDB(current);
+                return false;
+            }
             if (current.lockedUntil && new Date(current.lockedUntil) > new Date()) {
                 console.log("Auto sync skipped: another worker holds the sync lock.");
                 return false;
             }
 
             const lockUntil = new Date(Date.now() + 120 * 1000).toISOString();
-            await supabase.from('system_settings').upsert({
+            const { error: writeError } = await supabase.from('system_settings').upsert({
                 key: 'last_sheet_sync_status',
                 value: { ...current, status: 'syncing', lockedUntil: lockUntil },
                 updated_at: new Date().toISOString()
             });
 
+            if (writeError) throw writeError;
             return true;
         } catch (err) {
             console.error("Failed to acquire sync lock:", err);
-            return true; // Fallback to proceed if lock table isn't accessible
+            return false;
         }
     }
 
@@ -303,13 +317,19 @@ class LiveSheetAutoSyncService {
     }
 
     public async executeAutoSync(isManual = false): Promise<ImportSummary | null> {
-        if (this.isSyncing) return null;
+        if (this.isSyncing || this.remoteLockUntil > Date.now()) return null;
         if (!this.config || (!this.config.sheetId && !isManual)) return null;
         if (!isManual && typeof document !== 'undefined' && document.hidden) return null;
 
-        // Verify lock
-        const locked = await this.acquireLock();
-        if (!locked && !isManual) return null;
+        if (this.claiming || !this.initialized) return null;
+        if (!isManual && (!this.config.enabled || (this.lastSyncTime &&
+            Date.now() - this.lastSyncTime.getTime() < syncMinutes(this.config.syncIntervalMinutes) * 60000))) return null;
+        this.claiming = true;
+        try {
+            if (!await this.acquireLock(isManual) || !this.initialized) return null;
+        } finally {
+            this.claiming = false;
+        }
 
         this.isSyncing = true;
         this.syncError = null;
@@ -354,14 +374,14 @@ class LiveSheetAutoSyncService {
     private handleStorageEvent = (e: StorageEvent) => {
         if (e.key === 'triev_last_sheet_sync_ts' && e.newValue) {
             this.lastSyncTime = new Date(e.newValue);
+            this.restartTimers();
             this.notifyListeners();
         }
     };
 
     private handleVisibilityChange = () => {
         if (document.visibilityState === 'visible' && this.config?.enabled) {
-            // ✅ EGRESS: Default fallback 15 min (was 2 min).
-            const intervalMs = (this.config.syncIntervalMinutes || 15) * 60 * 1000;
+            const intervalMs = syncMinutes(this.config.syncIntervalMinutes) * 60 * 1000;
             if (!this.lastSyncTime || (Date.now() - this.lastSyncTime.getTime() > intervalMs + 5000)) {
                 console.log("Tab returned from background - triggering caught-up sync...");
                 this.executeAutoSync().catch(() => {});

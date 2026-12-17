@@ -206,7 +206,7 @@ const LeaderboardPage: React.FC<LeaderboardPageProps> = ({ scopedTlIds }) => {
         document.addEventListener('visibilitychange', handleVisibility);
 
         // Fallback: poll every 15 minutes
-        const pollInterval = setInterval(() => fetchData(), 15 * 60 * 1000);
+        const pollInterval = setInterval(() => { if (!document.hidden) fetchData(); }, 15 * 60 * 1000);
 
         return () => {
             document.removeEventListener('visibilitychange', handleVisibility);

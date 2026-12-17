@@ -163,6 +163,7 @@ export const SupabaseAuthProvider: React.FC<{ children: ReactNode }> = ({ childr
 
             const userId = session?.user.id;
             if (userId !== subscribedUserId) {
+                if (subscribedUserId) liveSheetAutoSync.destroy();
                 if (subscription) supabase.removeChannel(subscription);
                 subscription = null;
                 subscribedUserId = userId;
@@ -226,6 +227,8 @@ export const SupabaseAuthProvider: React.FC<{ children: ReactNode }> = ({ childr
                 setUserData(formatted);
                 if (formatted.id && formatted.role === 'admin') {
                     liveSheetAutoSync.initialize(formatted.id, formatted.fullName || `${formatted.role} User`);
+                } else {
+                    liveSheetAutoSync.destroy();
                 }
                 // Store role so logout redirect works even when userData closure is stale
                 try { localStorage.setItem('user_role', data.role || ''); } catch { /* storage unavailable */ }

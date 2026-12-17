@@ -253,7 +253,7 @@ const RMPerformance: React.FC<RMPerformanceProps> = ({ scopedRmIds }) => {
         };
         document.addEventListener('visibilitychange', handleVisibility);
 
-        const pollInterval = setInterval(() => fetchData(), 15 * 60 * 1000);
+        const pollInterval = setInterval(() => { if (!document.hidden) fetchData(); }, 15 * 60 * 1000);
 
         return () => {
             window.clearTimeout(midnightTimer);

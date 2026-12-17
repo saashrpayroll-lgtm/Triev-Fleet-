@@ -317,7 +317,7 @@ const CityOpsDashboard: React.FC = () => {
         document.addEventListener('visibilitychange', handleVisibilityChange);
 
         // Fallback: poll every 15 minutes
-        const pollInterval = setInterval(() => fetchDashboardData(), 15 * 60 * 1000);
+        const pollInterval = setInterval(() => { if (!document.hidden) fetchDashboardData(); }, 15 * 60 * 1000);
 
         return () => {
             document.removeEventListener('visibilitychange', handleVisibilityChange);

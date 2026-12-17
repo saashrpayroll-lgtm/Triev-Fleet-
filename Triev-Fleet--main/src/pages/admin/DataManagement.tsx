@@ -21,7 +21,7 @@ import StaffFilterSelectorModal from '@/components/StaffFilterSelectorModal';
 import { ZomatoVIPPopupControllerModal } from '@/components/admin/ZomatoVIPPopupControllerModal';
 import { RiderColumnMapping, LiveSyncStaffFilter, RiderImportConfig } from '@/types';
 
-import liveSheetAutoSync, { LiveSyncEngineStatus } from '@/services/LiveSheetAutoSyncService';
+import liveSheetAutoSync, { LiveSyncEngineStatus, syncMinutes } from '@/services/LiveSheetAutoSyncService';
 
 interface DataManagementProps {
     scopedCityOpsId?: string;
@@ -59,7 +59,7 @@ const DataManagement: React.FC<DataManagementProps> = ({ scopedCityOpsId }) => {
         apiKey: '', 
         enabled: false, 
         strictMirror: false,
-        syncIntervalMinutes: 2, // Default: every 2 minutes
+        syncIntervalMinutes: 30,
         columnMapping: DEFAULT_COLUMN_MAPPING,
         staffFilter: DEFAULT_STAFF_FILTER
     });
@@ -134,7 +134,7 @@ const DataManagement: React.FC<DataManagementProps> = ({ scopedCityOpsId }) => {
                                 ...val,
                                 columnMapping: val.columnMapping || DEFAULT_COLUMN_MAPPING,
                                 staffFilter: val.staffFilter || DEFAULT_STAFF_FILTER,
-                                syncIntervalMinutes: val.syncIntervalMinutes || 2
+                                syncIntervalMinutes: syncMinutes(val.syncIntervalMinutes)
                             }));
                         }
                         if (setting.key === 'wallet_update_config') {
@@ -730,7 +730,7 @@ const DataManagement: React.FC<DataManagementProps> = ({ scopedCityOpsId }) => {
                                                 <Clock size={14} className="text-emerald-500" /> Sync Update Frequency
                                             </label>
                                             <select
-                                                value={riderConfig.syncIntervalMinutes || 2}
+                                                value={syncMinutes(riderConfig.syncIntervalMinutes)}
                                                 onChange={e => {
                                                     const newInterval = Number(e.target.value);
                                                     const updated = { ...riderConfig, syncIntervalMinutes: newInterval };
@@ -739,11 +739,6 @@ const DataManagement: React.FC<DataManagementProps> = ({ scopedCityOpsId }) => {
                                                 }}
                                                 className="w-full p-3 rounded-xl border border-input bg-card text-foreground text-xs focus:ring-2 focus:ring-emerald-500 outline-none font-semibold"
                                             >
-                                                <option value={1}>Every 1 Minute (High Egress)</option>
-                                                <option value={2}>Every 2 Minutes</option>
-                                                <option value={5}>Every 5 Minutes</option>
-                                                <option value={10}>Every 10 Minutes</option>
-                                                <option value={15}>Every 15 Minutes (Recommended - Low Egress)</option>
                                                 <option value={30}>Every 30 Minutes (Ultra Low Egress)</option>
                                                 <option value={60}>Every 1 Hour</option>
                                             </select>
@@ -760,7 +755,7 @@ const DataManagement: React.FC<DataManagementProps> = ({ scopedCityOpsId }) => {
                                                 Auto Live Sync Engine
                                             </h4>
                                             <p className="text-[11px] text-muted-foreground mt-0.5">
-                                                {riderConfig.enabled ? `Syncing every ${riderConfig.syncIntervalMinutes || 2} mins` : 'Sync is currently paused'}
+                                                {riderConfig.enabled ? `Syncing every ${syncMinutes(riderConfig.syncIntervalMinutes)} mins` : 'Sync is currently paused'}
                                             </p>
                                         </div>
                                         <label className="relative inline-flex items-center cursor-pointer">

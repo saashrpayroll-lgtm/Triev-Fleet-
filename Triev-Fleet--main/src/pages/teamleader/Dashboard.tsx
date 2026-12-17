@@ -501,7 +501,7 @@ const Dashboard: React.FC = () => {
         document.addEventListener('visibilitychange', handleVisibilityChange);
 
         // Fallback: poll every 15 minutes
-        const pollInterval = setInterval(() => fetchStats(), 15 * 60 * 1000);
+        const pollInterval = setInterval(() => { if (!document.hidden) fetchStats(); }, 15 * 60 * 1000);
 
         return () => {
             document.removeEventListener('visibilitychange', handleVisibilityChange);
